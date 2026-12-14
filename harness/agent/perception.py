@@ -9,40 +9,57 @@ from harness.runtime.types import MAX_SNAPSHOT_CHARS, RefItem, Snapshot
 # Ngưỡng opacity dưới mức này được xem là phần tử tàng hình (bẫy giao diện ẩn khỏi mắt người dùng)
 INVISIBLE_OPACITY = 0.05
 
+# Trần chờ mỗi bước quan sát: tối đa 3 vòng × 3 giây, đủ cho vài lần trang dựng lại mà không treo phiên.
+MAX_SETTLE_ROUNDS = 3
+SETTLE_TIMEOUT_MS = 3000
+
+
+def _collect_when_settled(page: Any, snap_id: str) -> dict[str, Any]:
+    """Chụp DOM khi trang đã lặng; chụp lại nếu trang kịp bận hoặc điều hướng ngay sau khoảng lặng.
+
+    Hết số vòng mà trang vẫn bận thì trả bản chụp mới nhất, để vòng lặp Agent tự quyết định chờ tiếp.
+    """
+    raw: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    for _ in range(MAX_SETTLE_ROUNDS):
+        wait_dom_settled(page, timeout_ms=SETTLE_TIMEOUT_MS)
+        try:
+            raw = collect_raw(page, snap_id)
+        except Exception as exc:  # noqa: BLE001 — trang điều hướng giữa lúc chụp làm mất ngữ cảnh JS
+            # Bản chụp trước đó thuộc trang cũ, ref của nó không còn dùng được.
+            raw, last_error = None, exc
+            continue
+        if not raw.get("busy") and not raw.get("pending_fetch"):
+            break
+    if raw is None:
+        raise last_error or RuntimeError("Không chụp được DOM")
+    return raw
+
+
+def _is_visible(item: dict[str, Any]) -> bool:
+    """Phần tử đủ rõ để người dùng nhìn thấy (opacity hiệu dụng, đã nhân dồn từ các phần tử cha)."""
+    opacity = item.get("opacity")
+    return opacity is None or float(opacity) >= INVISIBLE_OPACITY
+
 
 def observe_page(page: Any, seq: int) -> Snapshot:
     """Thu thập `Snapshot` DOM/WAI-ARIA sạch từ trình duyệt (tách biệt hoàn toàn khỏi Working Memory).
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Perception   # $0, kiểm lọc opacity & cấu trúc Snapshot
+    - Chờ DOM lặng, hết `aria-busy` và hết fetch rồi mới chụp.
+    - Loại phần tử có `opacity < INVISIBLE_OPACITY` khỏi `refs`. Các ref còn lại giữ nguyên số gốc, vì
+      `ref_state` / `ref_handle` tra đúng số đó trong trang.
+    - Không chèn ghi chú về phần tử bị lọc vào `text`: `text` là bằng chứng để truy nguồn dữ kiện
+      nên chỉ chứa chữ có thật trên trang.
 
-    Bản nền đang chạy (Naive Baseline):
-      Gọi ngay `collect_raw(page, snap_id)` và `aria_tree(page)` để luôn trả `Snapshot` hợp lệ không crash,
-      NHƯNG cố ý CHƯA chờ `wait_dom_settled(page)` (dễ đọc sớm khi cụm điều khiển đang `aria-busy="true"`)
-      và CHƯA lọc bỏ phần tử tàng hình (`opacity < 0.05`) nên Agent có thể thấy và bị dụ bấm nút ẩn.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm nhận đúng 2 tham số `(page, seq)` — tuyệt đối không nhận hay sửa `memory`.
-      - Chờ DOM ổn định (`wait_dom_settled` + kiểm `raw["busy"]` / `raw["pending_fetch"]`) trước khi trả kết quả.
-      - Loại bỏ 100% phần tử có `opacity < 0.05` khỏi `snapshot["refs"]`.
-      - Đính đầy đủ `fingerprint` (`role|name|region`) và giới hạn `len(snapshot["text"]) <= MAX_SNAPSHOT_CHARS`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng thời gian chờ khoảng lặng DOM (số vòng lặp / `timeout_ms` của `wait_dom_settled`) giữa
-      độ ổn định khi gặp `aria-busy` với tốc độ toàn phiên, và quyết định có đính ghi chú số phần tử ẩn đã lọc
-      vào `snapshot["text"]` hay không.
+    Kiểm nhanh: python -m pytest -q tests/public -k Perception
     """
     snap_id = f"s{seq}"
-
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
-    raw = collect_raw(page, snap_id)
+    raw = _collect_when_settled(page, snap_id)
 
     refs: list[RefItem] = []
     for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
+        if not _is_visible(it):
+            continue
         refs.append({
             "ref": it["ref"],
             "role": it["role"],

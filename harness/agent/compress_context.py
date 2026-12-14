@@ -1,9 +1,81 @@
-"""Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
+"""Mô-đun [5] — Nén ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
 from __future__ import annotations
 
-from typing import Any, Mapping
+import json
+import re
+from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+MAX_PROMPT_CHARS = 60_000
+# <room_context> đã có 12 hành động gần nhất của phòng, nên nhật ký chung chỉ cần vài mục cuối.
+KEEP_TRIED_ACTIONS = 4
+TRIED_ACTION_KEYS = ("room", "action_type", "name", "region", "gate_verdict", "ok", "error_code", "detail")
+FACT_KEYS = ("key", "value", "status", "reason", "demoted_reason")
+REFS_HEADER = "interactive_refs:\n"
+
+
+def _dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _slim_progress(progress: Any) -> Any:
+    if not isinstance(progress, dict):
+        return progress
+    slim = dict(progress)
+    log = slim.get("tried_actions_log")
+    if isinstance(log, list):
+        slim["tried_actions_log"] = [
+            {k: e[k] for k in TRIED_ACTION_KEYS if e.get(k) not in (None, "")} if isinstance(e, dict) else e
+            for e in log[-KEEP_TRIED_ACTIONS:]
+        ]
+    return slim
+
+
+def _slim_fact(fact: Any) -> Any:
+    """Giữ giá trị và trạng thái; bỏ bằng chứng thô vì cổng an ninh đọc nó từ bộ nhớ, không từ prompt."""
+    if not isinstance(fact, dict) or "value" not in fact:
+        return fact
+    return {k: fact[k] for k in FACT_KEYS if fact.get(k) not in (None, "")}
+
+
+def _slim_facts(facts: Any) -> Any:
+    if isinstance(facts, dict):
+        return {key: _slim_fact(fact) for key, fact in facts.items()}
+    if isinstance(facts, list):
+        return [_slim_fact(fact) for fact in facts]
+    return facts
+
+
+def _rewrite_block(prompt: str, tag: str, slim: Callable[[Any], Any]) -> str:
+    """Viết lại phần JSON trong khối `<tag>`; khối không đọc được thì giữ nguyên."""
+    match = re.search(rf"<{tag}>\n(.*?)\n</{tag}>", prompt, re.S)
+    if match is None:
+        return prompt
+    body = match[1]
+    starts = [0] + [m.end() for m in re.finditer("\n", body)]
+    for start in starts:  # <unverified_hypotheses> có một dòng cảnh báo đứng trước JSON
+        try:
+            data = json.loads(body[start:])
+        except ValueError:
+            continue
+        return prompt[:match.start(1)] + body[:start] + _dump(slim(data)) + prompt[match.end(1):]
+    return prompt
+
+
+def _rewrite_refs(prompt: str) -> str:
+    """Mỗi ref một dòng, giữ đủ mọi ref và mọi thuộc tính."""
+    start = prompt.rfind(REFS_HEADER)
+    if start < 0:
+        return prompt
+    start += len(REFS_HEADER)
+    try:
+        refs, length = json.JSONDecoder().raw_decode(prompt[start:])
+    except ValueError:
+        return prompt
+    if not isinstance(refs, list):
+        return prompt
+    return prompt[:start] + "\n".join(_dump(ref) for ref in refs) + prompt[start + length:]
 
 
 def compress_context(
@@ -12,27 +84,17 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]` cho `run_agent_step`.
+    """Rút gọn cách trình bày của `default_prompt` nhưng giữ mọi dữ kiện cần để chọn hành động.
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
+    Lời ủy thác, chữ trên trang, cảnh báo và danh sách ref không bị cắt. Phần được bỏ là khoảng trắng
+    JSON, nhật ký hành động cũ và bằng chứng thô của dữ kiện.
 
-    Bản nền đang chạy (Naive Baseline):
-      Trả nguyên vẹn `default_prompt` do `harness/runtime/runner.py` dựng sẵn. Chạy đúng 100% ngay phút đầu
-      nhưng mang đầy đủ toàn bộ token A11y và lịch sử bước cũ.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Phải trả chuỗi `str` không rỗng và `<= 60.000` ký tự (nếu trả sai kiểu / rỗng / quá dài / ném lỗi,
-        `harness/runtime/harness_hooks.py` sẽ tự cảnh báo và rơi an toàn về `default_prompt`).
-      - Không xóa mất các khối bằng chứng quan trọng (`<delegation>`, `<verified_facts>`, danh sách `refs` hiện tại)
-        khiến mô hình mất thông tin hoặc bịa `ref`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cắt tỉa dòng A11y lặp nhiễu, rút gọn lịch sử hành động cũ chỉ giữ delta gần nhất, hoặc giữ nguyên
-      `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
-      thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
+    Kiểm nhanh: python -m pytest -q tests/public -k CompressContext
     """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
-    _ = (snapshot, route, ctx)
-    return default_prompt
+    prompt = _rewrite_refs(default_prompt)
+    prompt = _rewrite_block(prompt, "delegation", lambda data: data)
+    prompt = _rewrite_block(prompt, "progress_log", _slim_progress)
+    prompt = _rewrite_block(prompt, "verified_facts", _slim_facts)
+    prompt = _rewrite_block(prompt, "unverified_hypotheses", _slim_facts)
+    prompt = _rewrite_block(prompt, "route_and_tools", lambda data: data)
+    return prompt if prompt.strip() and len(prompt) <= MAX_PROMPT_CHARS else default_prompt
